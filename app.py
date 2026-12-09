@@ -214,6 +214,9 @@ class SharedTelemetryStore:
         self.verified_count = 0
         self.blocked_count = 0
         self.total_seats = 150
+        self.env_override = False
+        self.sim_co2_raw = 467
+        self.sim_noise_raw = 598
 
 
 @st.cache_resource
@@ -837,44 +840,45 @@ def on_message(client, userdata, msg):
             if store.verified_count == 1 or store.verified_count % 25 == 0:
                 log_security_event_threadsafe("VERIFIED", "Authenticated Packet", f"TLS + HMAC-SHA256 valid (seq #{seq})")
 
-            raw_status, raw_anomaly, raw_pred_class, raw_reason, raw_conf, raw_probs = evaluate_with_ml(
-                dc, entries, trig_a, trig_b, co2, noise, store.total_seats
-            )
-
             now_ts = time.time()
             prev_anomaly = store.anomaly
 
-            # 2-strike persistence filter + 4-second alert hold against transient spikes
-            if raw_anomaly:
-                store.consecutive_anomalies += 1
-                if store.consecutive_anomalies >= DEBOUNCE_STRIKES_REQUIRED or store.anomaly:
-                    store.anomaly = True
-                    store.verifying_transient = False
-                    store.alert_hold_until = now_ts + ALERT_HOLD_SECONDS
-                    store.status = raw_status
-                    store.pred_class = raw_pred_class
-                    store.reason = raw_reason
-                    store.confidence = raw_conf
-                    store.class_probs = raw_probs
-                else:
-                    store.verifying_transient = True
-            else:
-                store.consecutive_anomalies = 0
-                store.verifying_transient = False
-                if store.anomaly and now_ts < store.alert_hold_until:
-                    pass
-                else:
-                    store.anomaly = False
-                    store.status = raw_status
-                    store.pred_class = raw_pred_class
-                    store.reason = raw_reason
-                    store.confidence = raw_conf
-                    store.class_probs = raw_probs
+            if not store.env_override:
+                raw_status, raw_anomaly, raw_pred_class, raw_reason, raw_conf, raw_probs = evaluate_with_ml(
+                    dc, entries, trig_a, trig_b, co2, noise, store.total_seats
+                )
 
-            if store.anomaly and not prev_anomaly:
-                wake_vision = True
-            elif not store.anomaly and prev_anomaly:
-                reset_vision = True
+                # 2-strike persistence filter + 4-second alert hold against transient spikes
+                if raw_anomaly:
+                    store.consecutive_anomalies += 1
+                    if store.consecutive_anomalies >= DEBOUNCE_STRIKES_REQUIRED or store.anomaly:
+                        store.anomaly = True
+                        store.verifying_transient = False
+                        store.alert_hold_until = now_ts + ALERT_HOLD_SECONDS
+                        store.status = raw_status
+                        store.pred_class = raw_pred_class
+                        store.reason = raw_reason
+                        store.confidence = raw_conf
+                        store.class_probs = raw_probs
+                    else:
+                        store.verifying_transient = True
+                else:
+                    store.consecutive_anomalies = 0
+                    store.verifying_transient = False
+                    if store.anomaly and now_ts < store.alert_hold_until:
+                        pass
+                    else:
+                        store.anomaly = False
+                        store.status = raw_status
+                        store.pred_class = raw_pred_class
+                        store.reason = raw_reason
+                        store.confidence = raw_conf
+                        store.class_probs = raw_probs
+
+                if store.anomaly and not prev_anomaly:
+                    wake_vision = True
+                elif not store.anomaly and prev_anomaly:
+                    reset_vision = True
 
             store.door_count = dc
             store.entries_today = entries
@@ -884,13 +888,16 @@ def on_message(client, userdata, msg):
             store.noise_raw = noise
             store.last_updated = now_ts
 
+            logged_co2 = store.sim_co2_raw if store.env_override else co2
+            logged_noise = store.sim_noise_raw if store.env_override else noise
+
             store.history.append(
                 {
                     "Time": time.strftime("%H:%M:%S"),
                     "Door Count": dc,
                     "Entries Today": entries,
-                    "CO2 Raw": co2,
-                    "Noise Raw": noise,
+                    "CO2 Raw": logged_co2,
+                    "Noise Raw": logged_noise,
                     "State": store.status,
                     "AI Confidence (%)": round(store.confidence, 1),
                 }
@@ -975,6 +982,32 @@ with f2:
 with f3:
     if st.button("Reset All", use_container_width=True):
         send_signed_command(mqtt_client, command="reset")
+        st.session_state["env_override"] = False
+
+st.sidebar.divider()
+st.sidebar.subheader("Environmental Sensor Override")
+env_override = st.sidebar.checkbox("Manual CO₂ & Noise Control", value=False, key="env_override")
+co2_sim = st.sidebar.slider(
+    "CO₂ Level (ppm)",
+    min_value=400,
+    max_value=2000,
+    value=450,
+    step=25,
+    disabled=not env_override,
+)
+noise_sim = st.sidebar.slider(
+    "Noise Level (dB)",
+    min_value=30,
+    max_value=90,
+    value=35,
+    step=1,
+    disabled=not env_override,
+)
+
+with store.lock:
+    store.env_override = env_override
+    store.sim_co2_raw = int(np.clip(350 + ((co2_sim - 400) / 1600.0) * 3745, 0, 4095))
+    store.sim_noise_raw = int(np.clip(280 + ((noise_sim - 30) / 60.0) * 3815, 0, 4095))
 
 st.sidebar.divider()
 st.sidebar.subheader("CCTV Audit Feed")
@@ -1053,6 +1086,69 @@ current_hour = min(19, max(8, now.hour))
 @st.fragment(run_every=1.0)
 def render_live_dashboard(sel_month: int, sel_weekday: int, sel_hour: int):
     sync_store_to_session()
+
+    if env_override:
+        sim_co2_raw = int(np.clip(350 + ((co2_sim - 400) / 1600.0) * 3745, 0, 4095))
+        sim_noise_raw = int(np.clip(280 + ((noise_sim - 30) / 60.0) * 3815, 0, 4095))
+        st.session_state.co2_raw = sim_co2_raw
+        st.session_state.noise_raw = sim_noise_raw
+
+        status, anomaly, pred_class, reason, conf, probs = evaluate_with_ml(
+            st.session_state.door_count,
+            st.session_state.entries_today,
+            st.session_state.triggers_a,
+            st.session_state.triggers_b,
+            sim_co2_raw,
+            sim_noise_raw,
+            total_seats,
+        )
+        st.session_state.status = status
+        st.session_state.anomaly = anomaly
+        st.session_state.pred_class = pred_class
+        st.session_state.reason = reason
+        st.session_state.confidence = conf
+        st.session_state.class_probs = probs
+
+        with store.lock:
+            prev_anom = store.anomaly
+            store.sim_co2_raw = sim_co2_raw
+            store.sim_noise_raw = sim_noise_raw
+            store.anomaly = anomaly
+            store.status = status
+            store.pred_class = pred_class
+            store.reason = reason
+            store.confidence = conf
+            store.class_probs = probs
+
+        if anomaly and not prev_anom:
+            vision_worker.trigger_immediate_scan(new_frame=True)
+        elif not anomaly and prev_anom:
+            vision_worker.reset_audit()
+        st.session_state["_was_env_override"] = True
+
+    elif st.session_state.get("_was_env_override", False):
+        st.session_state["_was_env_override"] = False
+        with store.lock:
+            prev_anom = store.anomaly
+            status, anomaly, pred_class, reason, conf, probs = evaluate_with_ml(
+                store.door_count,
+                store.entries_today,
+                store.triggers_a,
+                store.triggers_b,
+                store.co2_raw,
+                store.noise_raw,
+                total_seats,
+            )
+            store.anomaly = anomaly
+            store.status = status
+            store.pred_class = pred_class
+            store.reason = reason
+            store.confidence = conf
+            store.class_probs = probs
+        sync_store_to_session()
+        if not anomaly and prev_anom:
+            vision_worker.reset_audit()
+
     vision_snap = vision_worker.get_snapshot()
 
     # ---------------------------------------------------------
