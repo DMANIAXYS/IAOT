@@ -1,0 +1,8 @@
+streamlit
+numpy
+pandas
+paho-mqtt
+pillow
+opencv-python-headless
+ultralytics
+torch
