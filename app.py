@@ -37,7 +37,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "library_ai_weights.json")
 FORECAST_MODEL_PATH = os.path.join(BASE_DIR, "library_forecast_weights.json")
 DEFAULT_VIDEO_PATH = os.path.join(BASE_DIR, "library_footage.mp4")
-WOKWI_PROJECT_URL = "https://wokwi.com/projects/460676017709932545"
+WOKWI_PROJECT_URL = "https://wokwi.com/projects/480876817709932545"
 
 # Cryptographic & MQTTS Broker Configuration
 SECRET_KEY      = b"AIOT_LIB_2026_SEC_KEY"
