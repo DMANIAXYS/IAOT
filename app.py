@@ -37,6 +37,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "library_ai_weights.json")
 FORECAST_MODEL_PATH = os.path.join(BASE_DIR, "library_forecast_weights.json")
 DEFAULT_VIDEO_PATH = os.path.join(BASE_DIR, "library_footage.mp4")
+WOKWI_PROJECT_URL = "https://wokwi.com/projects/460676017709932545"
 
 # Cryptographic & MQTTS Broker Configuration
 SECRET_KEY      = b"AIOT_LIB_2026_SEC_KEY"
@@ -160,13 +161,18 @@ def load_ai_models():
 
 @st.cache_resource
 def load_vision_detector():
-    """Loads the YOLO object detector used for event-triggered person counting."""
+    """Loads lightweight YOLO nano detector configured for single-CPU cloud containers."""
     if not YOLO_AVAILABLE:
         return None
-    for model_name in ["yolo11s.pt", "yolov8s.pt", "yolo11n.pt", "yolov8n.pt"]:
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
+    for model_name in ["yolov8n.pt", "yolo11n.pt"]:
         try:
             return YOLO(model_name)
-        except Exception:
+        except Exception as e:
+            print(f"[YOLO LOAD ERROR] {model_name}: {e}")
             continue
     return None
 
@@ -207,6 +213,7 @@ class SharedTelemetryStore:
         self.verifying_transient = False
 
         self.last_updated = time.time()
+        self.last_mqtt_rx = 0.0
         self.last_seq = 0
         self.last_sent_anomaly = None
         self.history = []
@@ -246,6 +253,7 @@ class BackgroundVisionWorker:
         self.sampled_ms = None
         self.force_new_frame = False
         self.is_scanning = False
+        self.last_error = None
 
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
@@ -275,6 +283,7 @@ class BackgroundVisionWorker:
             self.sampled_ms = None
             self.force_new_frame = False
             self.is_scanning = False
+            self.last_error = None
 
     def get_snapshot(self):
         with self.lock:
@@ -285,19 +294,25 @@ class BackgroundVisionWorker:
                 "audit_cycle": self.audit_cycle,
                 "next_yolo_sec": next_sec,
                 "is_scanning": self.is_scanning,
+                "last_error": self.last_error,
             }
 
     def _extract_and_detect(self, video_path: str, conf_thresh: float, keep_same_frame: bool):
-        if vision_model is None or not CV2_VIDEO_AVAILABLE or not os.path.exists(video_path):
+        if vision_model is None or not CV2_VIDEO_AVAILABLE:
+            self.last_error = "Vision model or OpenCV unavailable."
+            return None
+        if not video_path or not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
+            self.last_error = "Upload an .mp4 footage file in the sidebar to run CCTV audit."
             return None
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
+            self.last_error = "OpenCV failed to decode the video file."
             return None
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        duration_sec = min(30.0, total_frames / fps) if total_frames > 0 else 30.0
+        duration_sec = min(30.0, total_frames / fps) if total_frames > 0 else 10.0
 
         with self.lock:
             if (
@@ -319,13 +334,20 @@ class BackgroundVisionWorker:
 
         cap.release()
         if not ret or frame_bgr is None:
+            self.last_error = "Could not extract video frame."
             return None
+
+        # Resize wide HD frames to 640px for fast, low-RAM cloud CPU inference
+        h, w = frame_bgr.shape[:2]
+        if w > 640:
+            scale = 640.0 / w
+            frame_bgr = cv2.resize(frame_bgr, (640, int(h * scale)))
 
         # Class 0 restricts detection strictly to anonymous person bounding boxes
         results = vision_model.predict(
             frame_bgr,
             classes=[0],
-            conf=0.08,
+            conf=0.10,
             iou=0.45,
             imgsz=640,
             verbose=False,
@@ -350,6 +372,7 @@ class BackgroundVisionWorker:
             draw.rectangle([x1, max(0, y1 - 20), x1 + len(label) * 7 + 8, y1], fill=(16, 185, 129))
             draw.text((x1 + 4, max(2, y1 - 17)), label, fill=(255, 255, 255))
 
+        self.last_error = None
         ts_sec = round(target_ms / 1000.0, 2)
         return {
             "image": rgb_img,
@@ -361,7 +384,7 @@ class BackgroundVisionWorker:
 
     def _run_loop(self):
         while True:
-            self.wake_event.wait(timeout=0.25)
+            self.wake_event.wait(timeout=0.5)
             self.wake_event.clear()
 
             with self.store.lock:
@@ -375,6 +398,7 @@ class BackgroundVisionWorker:
                         self.audit_cycle = 0
                         self.last_check_time = 0.0
                         self.sampled_ms = None
+                        self.last_error = None
                 continue
 
             with self.lock:
@@ -396,20 +420,28 @@ class BackgroundVisionWorker:
                 if need_full_scan:
                     self.force_new_frame = False
 
-            res = self._extract_and_detect(
-                v_path,
-                c_thresh,
-                keep_same_frame=(params_changed and not need_full_scan),
-            )
-
-            with self.lock:
-                self.is_scanning = False
-                self._applied_params = cur_params
-                if res is not None:
-                    self.cached_audit = res
-                    self.last_cam_count = res["person_count"]
-                    if need_full_scan:
-                        self.last_check_time = time.time()
+            res = None
+            try:
+                res = self._extract_and_detect(
+                    v_path,
+                    c_thresh,
+                    keep_same_frame=(params_changed and not need_full_scan),
+                )
+            except Exception as e:
+                print(f"[VISION WORKER ERROR] {e}")
+                with self.lock:
+                    self.last_error = str(e)
+            finally:
+                with self.lock:
+                    self.is_scanning = False
+                    self._applied_params = cur_params
+                    if res is not None:
+                        self.cached_audit = res
+                        self.last_cam_count = res["person_count"]
+                        if need_full_scan:
+                            self.last_check_time = time.time()
+                    else:
+                        self.last_check_time = time.time() - (YOLO_AUDIT_INTERVAL_SEC - 4.0)
 
 
 @st.cache_resource
@@ -466,6 +498,11 @@ def sync_store_to_session():
         st.session_state.security_logs = list(store.security_logs)
         st.session_state.verified_count = store.verified_count
         st.session_state.blocked_count = store.blocked_count
+
+
+def is_esp32_online() -> bool:
+    with store.lock:
+        return (time.time() - store.last_mqtt_rx) < 12.0
 
 
 def compute_hmac(canonical_msg: str) -> str:
@@ -579,6 +616,90 @@ def evaluate_with_ml(
             "CCTV tie-breaker isolating degraded sensor."
         )
     return status, anomaly, pred_class, reason, confidence, probs
+
+
+def apply_local_fallback_command(command: str):
+    """Emulates ESP32 hardware response locally when Wokwi simulator is offline."""
+    wake_vision = False
+    reset_vision = False
+    with store.lock:
+        if (time.time() - store.last_mqtt_rx) < 12.0:
+            return
+        cap = max(60, int(store.total_seats))
+        if command == "increment":
+            store.door_count += 1
+            store.entries_today += 1
+            store.triggers_a += 1
+            store.triggers_b += 1
+            ratio = min(1.0, store.door_count / float(cap))
+            store.co2_raw = int(350 + ratio * 3500)
+            store.noise_raw = int(280 + ratio * 3400)
+        elif command == "decrement":
+            if store.door_count > 0:
+                store.door_count -= 1
+                store.triggers_a += 1
+                store.triggers_b += 1
+            ratio = min(1.0, store.door_count / float(cap))
+            store.co2_raw = int(350 + ratio * 3500)
+            store.noise_raw = int(280 + ratio * 3400)
+        elif command == "fault_a":
+            store.triggers_a += 5
+        elif command == "fault_b":
+            store.triggers_b += 5
+        elif command == "reset":
+            store.door_count = 0
+            store.entries_today = 0
+            store.triggers_a = 0
+            store.triggers_b = 0
+            store.co2_raw = 350
+            store.noise_raw = 280
+            store.consecutive_anomalies = 0
+            store.alert_hold_until = 0.0
+            store.env_override = False
+
+        prev_anomaly = store.anomaly
+        active_co2 = store.sim_co2_raw if store.env_override else store.co2_raw
+        active_noise = store.sim_noise_raw if store.env_override else store.noise_raw
+        status, anomaly, pred_class, reason, conf, probs = evaluate_with_ml(
+            store.door_count,
+            store.entries_today,
+            store.triggers_a,
+            store.triggers_b,
+            active_co2,
+            active_noise,
+            store.total_seats,
+        )
+        store.status = status
+        store.anomaly = anomaly
+        store.pred_class = pred_class
+        store.reason = reason
+        store.confidence = conf
+        store.class_probs = probs
+        store.last_updated = time.time()
+
+        store.history.append(
+            {
+                "Time": time.strftime("%H:%M:%S"),
+                "Door Count": store.door_count,
+                "Entries Today": store.entries_today,
+                "CO2 Raw": active_co2,
+                "Noise Raw": active_noise,
+                "State": store.status,
+                "AI Confidence (%)": round(store.confidence, 1),
+            }
+        )
+        store.history = store.history[-150:]
+
+        if store.anomaly and not prev_anomaly:
+            wake_vision = True
+        elif not store.anomaly and prev_anomaly:
+            reset_vision = True
+
+    if wake_vision:
+        vision_worker.trigger_immediate_scan(new_frame=True)
+    elif reset_vision:
+        vision_worker.reset_audit()
+
 
 def style_sensor_table(row: pd.Series):
     """Applies semantic row colors to distinguish healthy, degraded, and failed sensors."""
@@ -835,12 +956,13 @@ def on_message(client, userdata, msg):
                 log_security_event_threadsafe("BLOCKED", "Replay Rejected", f"Duplicate sequence number #{seq}")
                 return
 
+            now_ts = time.time()
             store.last_seq = seq
+            store.last_mqtt_rx = now_ts
             store.verified_count += 1
             if store.verified_count == 1 or store.verified_count % 25 == 0:
                 log_security_event_threadsafe("VERIFIED", "Authenticated Packet", f"TLS + HMAC-SHA256 valid (seq #{seq})")
 
-            now_ts = time.time()
             prev_anomaly = store.anomaly
 
             if not store.env_override:
@@ -966,27 +1088,33 @@ st.sidebar.subheader("Door & System Controls")
 
 c1, c2 = st.sidebar.columns(2)
 with c1:
-    if st.button("+1 Entry (A->B)", use_container_width=True):
+    if st.button("+1 Entry (A->B)", width="stretch"):
         send_signed_command(mqtt_client, command="increment")
+        apply_local_fallback_command("increment")
         st.rerun()
 with c2:
-    if st.button("-1 Exit (B->A)", use_container_width=True):
+    if st.button("-1 Exit (B->A)", width="stretch"):
         send_signed_command(mqtt_client, command="decrement")
+        apply_local_fallback_command("decrement")
         st.rerun()
 
 f1, f2, f3 = st.sidebar.columns(3)
 with f1:
-    if st.button("Fault A", use_container_width=True):
+    if st.button("Fault A", width="stretch"):
         send_signed_command(mqtt_client, command="fault_a")
+        apply_local_fallback_command("fault_a")
         st.rerun()
 with f2:
-    if st.button("Fault B", use_container_width=True):
+    if st.button("Fault B", width="stretch"):
         send_signed_command(mqtt_client, command="fault_b")
+        apply_local_fallback_command("fault_b")
         st.rerun()
 with f3:
-    if st.button("Reset All", use_container_width=True):
+    if st.button("Reset All", width="stretch"):
         send_signed_command(mqtt_client, command="reset")
+        apply_local_fallback_command("reset")
         st.session_state["env_override"] = False
+        st.rerun()
 
 st.sidebar.divider()
 st.sidebar.subheader("Environmental Sensor Override")
@@ -1021,12 +1149,23 @@ uploaded_video = st.sidebar.file_uploader(
 
 active_video_path = DEFAULT_VIDEO_PATH
 if uploaded_video is not None:
+    file_sig = f"{uploaded_video.name}_{uploaded_video.size}"
     temp_vid = os.path.join(tempfile.gettempdir(), "uploaded_library_footage.mp4")
-    with open(temp_vid, "wb") as f:
-        f.write(uploaded_video.read())
+    if (
+        st.session_state.get("_saved_video_sig") != file_sig
+        or not os.path.exists(temp_vid)
+        or os.path.getsize(temp_vid) == 0
+    ):
+        uploaded_video.seek(0)
+        tmp_part = temp_vid + ".part"
+        with open(tmp_part, "wb") as f:
+            f.write(uploaded_video.read())
+        os.replace(tmp_part, temp_vid)
+        st.session_state["_saved_video_sig"] = file_sig
+        vision_worker.trigger_immediate_scan(new_frame=True)
     active_video_path = temp_vid
 elif not os.path.exists(DEFAULT_VIDEO_PATH):
-    st.sidebar.warning("No footage file found in project directory.")
+    st.sidebar.warning("Upload an .mp4 video above to enable CCTV person detection.")
 
 yolo_conf = st.sidebar.slider(
     "Detection Confidence Threshold",
@@ -1039,7 +1178,7 @@ vision_worker.update_config(active_video_path, yolo_conf)
 
 st.sidebar.divider()
 st.sidebar.subheader("Security Verification")
-if st.sidebar.button("Inject Forged Packet (Spoof Test)", use_container_width=True):
+if st.sidebar.button("Inject Forged Packet (Spoof Test)", width="stretch"):
     forged_payload = json.dumps(
         {
             "door_count": 99,
@@ -1090,6 +1229,21 @@ current_hour = min(19, max(8, now.hour))
 @st.fragment(run_every=1.0)
 def render_live_dashboard(sel_month: int, sel_weekday: int, sel_hour: int):
     sync_store_to_session()
+
+    hw_online = is_esp32_online()
+    st_col1, st_col2 = st.columns([3.2, 1.0])
+    with st_col1:
+        if hw_online:
+            st.success(
+                "🟢 **ESP32 Hardware Node Online** — Receiving live TLS MQTTS (Port 8883) telemetry from Wokwi."
+            )
+        else:
+            st.info(
+                "🟡 **Standalone Evaluation Mode** — Wokwi ESP32 is inactive; sidebar controls are emulating the microcontroller locally. "
+                "Open Wokwi side-by-side to test live MQTTS hardware control."
+            )
+    with st_col2:
+        st.link_button("🔌 Open Wokwi ESP32", WOKWI_PROJECT_URL, width="stretch")
 
     if env_override:
         sim_co2_raw = int(np.clip(350 + ((co2_sim - 400) / 1600.0) * 3745, 0, 4095))
@@ -1264,7 +1418,7 @@ def render_live_dashboard(sel_month: int, sel_weekday: int, sel_hour: int):
                         f"(~{best_slot['Expected Free Seats']} seats available, {best_slot['Predicted Fullness (%)']}% full)"
                     )
 
-                st.dataframe(today_df, use_container_width=True, hide_index=True)
+                st.dataframe(today_df, width="stretch", hide_index=True)
 
         with col_week:
             st.subheader(f"Weekly Peak & Availability Forecast ({sel_month_name})")
@@ -1317,11 +1471,11 @@ def render_live_dashboard(sel_month: int, sel_weekday: int, sel_hour: int):
                 f"**Highest Availability:** {quietest_day['Day']} (~{quietest_day['Avg Free Seats']} free seats avg)"
             )
 
-            st.dataframe(week_df, use_container_width=True, hide_index=True)
+            st.dataframe(week_df, width="stretch", hide_index=True)
 
         with st.expander("Full Weekly Hourly Occupancy Matrix (08:00 - 19:00)"):
             grid_df = pd.DataFrame(hourly_grid, index=[f"{h:02d}:00" for h in OPEN_HOURS])
-            st.dataframe(grid_df, use_container_width=True)
+            st.dataframe(grid_df, width="stretch")
 
         st.markdown(
             """
@@ -1367,7 +1521,7 @@ def render_live_dashboard(sel_month: int, sel_weekday: int, sel_hour: int):
                 )
 
                 if vision_model is None:
-                    st.error("YOLO vision backend unavailable. Install ultralytics and opencv-python.")
+                    st.error("YOLO vision backend unavailable. Install ultralytics and opencv-python-headless.")
                 else:
                     audit_res = vision_snap["audit_res"]
                     audit_cycle = vision_snap["audit_cycle"]
@@ -1387,8 +1541,10 @@ def render_live_dashboard(sel_month: int, sel_weekday: int, sel_hour: int):
                                     f"(t = {audit_res['timestamp_sec']}s) | Detected: {cam_cnt} "
                                     f"| Compensated Estimate: {comp_cnt}"
                                 ),
-                                use_container_width=True,
+                                width="stretch",
                             )
+                        elif vision_snap.get("last_error"):
+                            st.warning(f"Vision Audit Notice: {vision_snap['last_error']}")
                         else:
                             st.info("Executing initial background YOLO frame verification...")
 
@@ -1449,7 +1605,7 @@ def render_live_dashboard(sel_month: int, sel_weekday: int, sel_hour: int):
                         health_df = pd.DataFrame(health_rows)
                         st.dataframe(
                             health_df.style.apply(style_sensor_table, axis=1),
-                            use_container_width=True,
+                            width="stretch",
                             hide_index=True,
                         )
             else:
@@ -1534,11 +1690,11 @@ def render_live_dashboard(sel_month: int, sel_weekday: int, sel_hour: int):
                     },
                 ]
             )
-            st.dataframe(compliance_df, use_container_width=True, hide_index=True)
+            st.dataframe(compliance_df, width="stretch", hide_index=True)
 
             st.subheader("Packet Integrity & Intrusion Audit Log")
             if st.session_state.security_logs:
-                st.dataframe(pd.DataFrame(st.session_state.security_logs), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(st.session_state.security_logs), width="stretch", hide_index=True)
             else:
                 st.info("Awaiting incoming MQTTS packets...")
 
