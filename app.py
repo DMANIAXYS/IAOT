@@ -968,17 +968,21 @@ c1, c2 = st.sidebar.columns(2)
 with c1:
     if st.button("+1 Entry (A->B)", use_container_width=True):
         send_signed_command(mqtt_client, command="increment")
+        st.rerun()
 with c2:
     if st.button("-1 Exit (B->A)", use_container_width=True):
         send_signed_command(mqtt_client, command="decrement")
+        st.rerun()
 
 f1, f2, f3 = st.sidebar.columns(3)
 with f1:
     if st.button("Fault A", use_container_width=True):
         send_signed_command(mqtt_client, command="fault_a")
+        st.rerun()
 with f2:
     if st.button("Fault B", use_container_width=True):
         send_signed_command(mqtt_client, command="fault_b")
+        st.rerun()
 with f3:
     if st.button("Reset All", use_container_width=True):
         send_signed_command(mqtt_client, command="reset")
